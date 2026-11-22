@@ -32,6 +32,7 @@ from apps.documents.models import (
     ValidationError,
     ValidationStatusChoices,
 )
+from apps.documents.permissions import IsComplianceAuditorOrAdmin
 from apps.documents.search import apply_document_search
 from apps.documents.serializers import (
     CrossReconciliationRequestSerializer,
@@ -69,7 +70,7 @@ class DocumentViewSet(viewsets.ModelViewSet):
     - search (GET /api/documents/search/): Full-text search with relevance ranking.
     - correct (POST /api/documents/{id}/correct/): Validated operator manual corrections.
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsComplianceAuditorOrAdmin]
     pagination_class = DocumentPagination
     http_method_names = ["get", "post", "head", "options"]
 
@@ -340,13 +341,9 @@ class DocumentViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        explicit_operator = data.get("operator")
-        if explicit_operator and explicit_operator.strip() and explicit_operator.strip().lower() != "operator":
-            operator = explicit_operator.strip()
-        elif request.user and request.user.is_authenticated:
-            operator = request.user.username
-        else:
-            operator = explicit_operator or "operator"
+        # SEC-02: Strictly derive operator identity from authenticated server-side session.
+        # Ignore any client-supplied operator value to prevent audit log spoofing and impersonation.
+        operator = request.user.username if request.user and request.user.is_authenticated else "system"
         reason = data.get("reason") or "Manual operator correction"
 
         # 4. Atomic transactional persistence and audit recording
@@ -545,7 +542,7 @@ class CrossReconciliationViewSet(viewsets.ModelViewSet):
     - create (POST /api/reconciliations/): Trigger reconciliation between two documents.
     - re_reconcile (POST /api/reconciliations/{id}/re-reconcile/): Re-runs verification with fresh data.
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsComplianceAuditorOrAdmin]
     pagination_class = DocumentPagination
     serializer_class = CrossReconciliationSerializer
     http_method_names = ["get", "post", "head", "options"]
@@ -603,7 +600,7 @@ class CrossReconciliationViewSet(viewsets.ModelViewSet):
         data_b = _format_model_extraction_to_dict(ext_b)
 
         tol_decimal = Decimal(str(tolerance)) if tolerance else Decimal("0.05")
-        verifier = CrossDocumentVerifier(default_tolerance=tol_decimal)
+        verifier = CrossDocumentVerifier(default_tolerance=tol_decimal, detect_duplicates=True)
         result = verifier.reconcile(data_a, data_b, doc_a_id=str(doc_a.id), doc_b_id=str(doc_b.id))
 
         rec = CrossReconciliation.objects.create(
@@ -624,48 +621,76 @@ class CrossReconciliationViewSet(viewsets.ModelViewSet):
         """
         Initiates cross-document verification between doc_a and doc_b.
         Validates existence, distinctness, and structured extraction availability.
-        Executes reconciliation and persists findings.
+        Executes reconciliation atomically with deadlock-free row locking (SEC-06 remediation).
         """
         serializer = CrossReconciliationRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        doc_a = serializer.validated_data["doc_a"]
-        doc_b = serializer.validated_data["doc_b"]
+        doc_a_id = serializer.validated_data["doc_a"].id
+        doc_b_id = serializer.validated_data["doc_b"].id
         tolerance = serializer.validated_data.get("tolerance", Decimal("0.05"))
 
-        # Guard against active queued or processing states (409 Conflict) - TASK-018 F-02 fix
-        invalid_statuses = (DocumentStatus.QUEUED, DocumentStatus.PROCESSING)
-        if doc_a.status in invalid_statuses or doc_b.status in invalid_statuses:
-            return Response(
-                {
-                    "error": "Cannot reconcile documents while one or both are queued or actively being processed.",
-                    "doc_a_id": str(doc_a.id),
-                    "doc_a_status": doc_a.status,
-                    "doc_b_id": str(doc_b.id),
-                    "doc_b_status": doc_b.status,
-                },
-                status=status.HTTP_409_CONFLICT,
-            )
+        # SEC-06: Deterministic lock ordering to prevent concurrent deadlocks
+        ordered_ids = sorted([doc_a_id, doc_b_id])
 
-        logger.info(f"[API] Reconciling doc_a={doc_a.id} and doc_b={doc_b.id} (tolerance={tolerance})")
+        with transaction.atomic():
+            locked_docs = {
+                d.id: d
+                for d in Document.objects.select_for_update().filter(id__in=ordered_ids)
+            }
+            if len(locked_docs) != 2:
+                return Response(
+                    {"error": "One or both documents could not be locked for reconciliation."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            doc_a = locked_docs[doc_a_id]
+            doc_b = locked_docs[doc_b_id]
 
-        rec = self._execute_and_persist_reconciliation(doc_a, doc_b, tolerance)
+            # Guard against active queued or processing states (409 Conflict)
+            invalid_statuses = (DocumentStatus.QUEUED, DocumentStatus.PROCESSING)
+            if doc_a.status in invalid_statuses or doc_b.status in invalid_statuses:
+                return Response(
+                    {
+                        "error": "Cannot reconcile documents while one or both are queued or actively being processed.",
+                        "doc_a_id": str(doc_a.id),
+                        "doc_a_status": doc_a.status,
+                        "doc_b_id": str(doc_b.id),
+                        "doc_b_status": doc_b.status,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            logger.info(f"[API] Reconciling doc_a={doc_a.id} and doc_b={doc_b.id} (tolerance={tolerance})")
+            rec = self._execute_and_persist_reconciliation(doc_a, doc_b, tolerance)
+
         return Response(CrossReconciliationSerializer(rec).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=["post"], url_path="re-reconcile")
     def re_reconcile(self, request: Request, pk=None) -> Response:
         """
         Re-runs reconciliation for an existing pair using latest document data and optional custom tolerance.
-        Guards atomically against queued or active processing states (TASK-018 F-02 remediation).
+        Guards atomically with row-locking against queued or active processing states (SEC-06 remediation).
         """
         rec = self.get_object()
         raw_tol = request.data.get("tolerance")
         tolerance = Decimal(str(raw_tol)) if raw_tol is not None else Decimal("0.05")
 
+        # SEC-06: Deterministic lock ordering
+        ordered_ids = sorted([rec.doc_a_id, rec.doc_b_id])
+
         # Atomically inspect current status of both source documents before re-reconciling
         with transaction.atomic():
-            doc_a = Document.objects.select_for_update().get(id=rec.doc_a_id)
-            doc_b = Document.objects.select_for_update().get(id=rec.doc_b_id)
+            locked_docs = {
+                d.id: d
+                for d in Document.objects.select_for_update().filter(id__in=ordered_ids)
+            }
+            if len(locked_docs) != 2:
+                return Response(
+                    {"error": "One or both documents could not be locked for re-reconciliation."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            doc_a = locked_docs[rec.doc_a_id]
+            doc_b = locked_docs[rec.doc_b_id]
 
             invalid_statuses = (DocumentStatus.QUEUED, DocumentStatus.PROCESSING)
             if doc_a.status in invalid_statuses or doc_b.status in invalid_statuses:
@@ -681,4 +706,5 @@ class CrossReconciliationViewSet(viewsets.ModelViewSet):
                 )
 
             new_rec = self._execute_and_persist_reconciliation(doc_a, doc_b, tolerance)
+
         return Response(CrossReconciliationSerializer(new_rec).data, status=status.HTTP_201_CREATED)

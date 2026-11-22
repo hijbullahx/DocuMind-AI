@@ -17,13 +17,7 @@ from decimal import Decimal
 import json
 import os
 import sys
-import unittest.mock as mock
 import uuid
-
-# Provide mock stubs for optional worker/parser modules if not installed in environment
-for mod in ["celery", "celery.shared_task", "pymupdf", "fitz", "pdfplumber", "easyocr"]:
-    if mod not in sys.modules:
-        sys.modules[mod] = mock.MagicMock()
 
 import django
 os.environ.setdefault("CELERY_TASK_ALWAYS_EAGER", "true")
@@ -54,8 +48,10 @@ def setup_test_env():
 
 @pytest.fixture
 def api_client():
-    from django.contrib.auth.models import User
+    from django.contrib.auth.models import Group, User
     user, _ = User.objects.get_or_create(username="test_reconciler", defaults={"email": "reconciler@documind.test"})
+    group, _ = Group.objects.get_or_create(name="Compliance Auditors")
+    user.groups.add(group)
     client = APIClient()
     client.force_authenticate(user=user)
     return client

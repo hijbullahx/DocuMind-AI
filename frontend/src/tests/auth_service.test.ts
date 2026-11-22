@@ -91,7 +91,7 @@ describe('TASK-020: Authorization Header Injection & API Security', () => {
     try {
       await api.getDocumentDetail('doc-1')
       assert.notStrictEqual(capturedHeaders, null)
-      assert.strictEqual(capturedHeaders?.get('Authorization'), 'Bearer test-jwt-token-999')
+      assert.strictEqual((capturedHeaders as Headers | null)?.get('Authorization'), 'Bearer test-jwt-token-999')
     } finally {
       globalThis.fetch = originalFetch
       clearStoredAuth()
@@ -114,7 +114,7 @@ describe('TASK-020: Authorization Header Injection & API Security', () => {
     try {
       await api.checkBackendHealth()
       assert.notStrictEqual(capturedHeaders, null)
-      assert.strictEqual(capturedHeaders?.get('Authorization'), null)
+      assert.strictEqual((capturedHeaders as Headers | null)?.get('Authorization'), null)
     } finally {
       globalThis.fetch = originalFetch
     }
@@ -126,13 +126,13 @@ describe('TASK-020: Token Refresh & Unauthorized Interception', () => {
     clearStoredAuth()
     setStoredTokens({ access: 'expired-access-token', refresh: 'valid-refresh-token' })
 
-    let requestCount = 0
+    let _requestCount = 0
     let refreshAttempted = false
     const originalFetch = globalThis.fetch
 
     globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const urlStr = String(input)
-      requestCount++
+      _requestCount++
 
       if (urlStr.includes('/auth/refresh/')) {
         refreshAttempted = true
@@ -205,6 +205,71 @@ describe('TASK-020: Token Refresh & Unauthorized Interception', () => {
       assert.strictEqual(getStoredRefreshToken(), null)
     } finally {
       unsubscribe()
+      globalThis.fetch = originalFetch
+      clearStoredAuth()
+    }
+  })
+
+  test('handles concurrent 401 requests with single shared refresh call and stores rotated token (SEC-08)', async () => {
+    clearStoredAuth()
+    setStoredTokens({ access: 'stale-access', refresh: 'valid-refresh-initial' })
+
+    let refreshCallCount = 0
+    const originalFetch = globalThis.fetch
+
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = String(input)
+
+      if (urlStr.includes('/auth/refresh/')) {
+        refreshCallCount++
+        // Simulate network delay
+        await new Promise((r) => setTimeout(r, 20))
+        return new Response(
+          JSON.stringify({ access: 'new-concurrent-access', refresh: 'rotated-refresh-token-v2' }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        )
+      }
+
+      const authHeader = new Headers(init?.headers).get('Authorization')
+      if (authHeader === 'Bearer stale-access') {
+        return new Response(JSON.stringify({ detail: 'Token expired' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+
+      if (authHeader === 'Bearer new-concurrent-access') {
+        return new Response(JSON.stringify({ id: urlStr.split('/').pop(), filename: 'concurrent.pdf' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+
+      return new Response(null, { status: 500 })
+    }
+
+    try {
+      // Fire 3 simultaneous requests that all hit 401
+      const [res1, res2, res3] = await Promise.all([
+        api.getDocumentDetail('doc-concurrent-1'),
+        api.getDocumentDetail('doc-concurrent-2'),
+        api.getDocumentDetail('doc-concurrent-3'),
+      ])
+
+      assert.strictEqual(res1.filename, 'concurrent.pdf')
+      assert.strictEqual(res2.filename, 'concurrent.pdf')
+      assert.strictEqual(res3.filename, 'concurrent.pdf')
+
+      // Exactly ONE refresh request must have been dispatched
+      assert.strictEqual(refreshCallCount, 1)
+
+      // Both access token and rotated refresh token must be stored
+      assert.strictEqual(getStoredAccessToken(), 'new-concurrent-access')
+      assert.strictEqual(getStoredRefreshToken(), 'rotated-refresh-token-v2')
+    } finally {
       globalThis.fetch = originalFetch
       clearStoredAuth()
     }

@@ -251,10 +251,12 @@ class CrossDocumentVerifier:
         default_tolerance: Union[Decimal, float, str] = DEFAULT_TOLERANCE,
         strict_reference_matching: bool = False,
         min_item_similarity: float = 0.70,
+        detect_duplicates: bool = False,
     ):
         self.default_tolerance = _coerce_tolerance(default_tolerance)
         self.strict_reference_matching = strict_reference_matching
         self.min_item_similarity = min_item_similarity
+        self.detect_duplicates = detect_duplicates
 
     def _coerce_input(self, doc_input: Any, doc_name: str) -> Tuple[Optional[InvoiceExtraction], Optional[CrossDocumentDiscrepancy]]:
         """Safely coerces various document inputs into an InvoiceExtraction model."""
@@ -343,6 +345,7 @@ class CrossDocumentVerifier:
         doc_b_id: str = "doc_b",
         tolerance: Optional[Union[Decimal, float, str]] = None,
         strict_reference_matching: Optional[bool] = None,
+        detect_duplicates: Optional[bool] = None,
     ) -> CrossVerificationResult:
         """
         Reconciles two documents and returns a structured CrossVerificationResult.
@@ -354,9 +357,11 @@ class CrossDocumentVerifier:
             doc_b_id: Label / identifier for Document B.
             tolerance: Custom arithmetic discrepancy threshold (default 0.05).
             strict_reference_matching: True if reference/invoice numbers must match identically (ERROR if different).
+            detect_duplicates: Whether to flag CROSS_POTENTIAL_DUPLICATE warning if supplier, reference, and total match.
         """
         tol = _coerce_tolerance(tolerance) if tolerance is not None else self.default_tolerance
         strict_ref = strict_reference_matching if strict_reference_matching is not None else self.strict_reference_matching
+        detect_dup = detect_duplicates if detect_duplicates is not None else self.detect_duplicates
 
         fields_compared: List[str] = []
         discrepancies: List[CrossDocumentDiscrepancy] = []
@@ -600,7 +605,8 @@ class CrossDocumentVerifier:
 
         # 8c. Potential Duplicate Document Detection
         if (
-            supp_a and supp_b and supp_a == supp_b
+            detect_dup
+            and supp_a and supp_b and supp_a == supp_b
             and ref_a and ref_b and ref_a == ref_b
             and model_a.total is not None and model_b.total is not None
             and abs(model_a.total - model_b.total) <= tol

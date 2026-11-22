@@ -16,13 +16,7 @@ from decimal import Decimal
 import json
 import os
 import sys
-import unittest.mock as mock
 import uuid
-
-# Provide mock stubs for optional worker/parser modules if not installed in environment
-for mod in ["celery", "celery.shared_task", "pymupdf", "fitz", "pdfplumber", "easyocr"]:
-    if mod not in sys.modules:
-        sys.modules[mod] = mock.MagicMock()
 
 import django
 os.environ.setdefault("CELERY_TASK_ALWAYS_EAGER", "true")
@@ -55,8 +49,10 @@ def setup_test_env():
 
 @pytest.fixture
 def api_client():
-    from django.contrib.auth.models import User
+    from django.contrib.auth.models import Group, User
     user, _ = User.objects.get_or_create(username="test_operator", defaults={"email": "operator@documind.test"})
+    group, _ = Group.objects.get_or_create(name="Compliance Auditors")
+    user.groups.add(group)
     client = APIClient()
     client.force_authenticate(user=user)
     return client
@@ -150,7 +146,7 @@ class TestDocumentCorrectionAPI:
         assert data["extraction"]["supplier_name"] == "Acme Corporation Official"
         assert data["extraction"]["total"] == "1100.00"
 
-        # Verify AuditLog entries
+        # Verify AuditLog entries (SEC-02: operator is derived server-side from request.user, ignoring client payload)
         logs = AuditLog.objects.filter(document=doc, action="MANUAL_CORRECTION").order_by("created_at")
         assert logs.count() >= 3
 
@@ -158,7 +154,7 @@ class TestDocumentCorrectionAPI:
         assert inv_log is not None
         assert inv_log.old_value == "INV-2026-001"
         assert inv_log.new_value == "INV-2026-001-CORRECTED"
-        assert inv_log.user_id == "auditor_alice"
+        assert inv_log.user_id == "test_operator"
         assert inv_log.reason == "Corrected arithmetic discrepancy and supplier legal name"
 
         tot_log = logs.filter(field_name="total").first()
@@ -170,7 +166,7 @@ class TestDocumentCorrectionAPI:
         doc.refresh_from_db()
         corrections = doc.metadata.get("manual_corrections", {})
         assert corrections.get("is_corrected") is True
-        assert corrections.get("last_corrected_by") == "auditor_alice"
+        assert corrections.get("last_corrected_by") == "test_operator"
         assert "original_extraction" in corrections
         assert corrections["original_extraction"]["invoice_number"] == "INV-2026-001"
         assert corrections["original_extraction"]["total"] == "1200.00"
@@ -217,11 +213,11 @@ class TestDocumentCorrectionAPI:
         assert data["extraction"]["line_items"][1]["description"] == "New Additional Safety Goggles"
         assert data["extraction"]["line_items"][1]["amount"] == "500.00"
 
-        # Verify line items audit log
+        # Verify line items audit log (SEC-02: attribution derived from authenticated request.user)
         li_log = AuditLog.objects.filter(document=doc, action="MANUAL_CORRECTION", field_name="line_items").first()
         assert li_log is not None
         assert "2 line items" in li_log.new_value
-        assert li_log.user_id == "auditor_bob"
+        assert li_log.user_id == "test_operator"
 
     def test_guard_against_active_processing(self, api_client, sample_document):
         """Rejects correction if document status is PROCESSING (HTTP 409 Conflict)."""

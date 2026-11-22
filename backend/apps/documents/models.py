@@ -80,6 +80,9 @@ class Document(models.Model):
             models.Index(fields=['created_at']),
             GinIndex(fields=['search_vector'], name='doc_search_vector_gin'),
         ]
+        permissions = [
+            ('can_audit_documents', 'Can audit documents and compliance reconciliations'),
+        ]
 
     def __str__(self) -> str:
         return f"{self.filename} ({self.id}) - {self.status}"

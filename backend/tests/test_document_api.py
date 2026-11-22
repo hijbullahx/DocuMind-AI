@@ -71,8 +71,16 @@ class BaseAPITest:
 
 @pytest.fixture
 def client():
-    """Returns a fresh DRF APIClient."""
-    return APIClient()
+    """Returns an authenticated DRF APIClient for compliance operator."""
+    from django.contrib.auth.models import Group, User
+    user, _ = User.objects.get_or_create(username="api_operator", defaults={"email": "operator@documind.test"})
+    user.is_active = True
+    auditor_group, _ = Group.objects.get_or_create(name="Compliance Auditors")
+    user.groups.add(auditor_group)
+    user.save()
+    api_client = APIClient()
+    api_client.force_authenticate(user=user)
+    return api_client
 
 
 # =========================================================================

@@ -43,6 +43,55 @@ function notifyUnauthorized() {
   })
 }
 
+// In-flight refresh promise mutex for SEC-08 concurrent refresh handling
+let refreshPromise: Promise<string | null> | null = null
+
+export async function executeTokenRefresh(): Promise<string | null> {
+  if (refreshPromise) {
+    return refreshPromise
+  }
+
+  refreshPromise = (async () => {
+    const refreshToken = getStoredRefreshToken()
+    if (!refreshToken) {
+      clearStoredAuth()
+      notifyUnauthorized()
+      return null
+    }
+
+    try {
+      const refreshRes = await fetch(`${API_BASE}/auth/refresh/`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ refresh: refreshToken }),
+      })
+
+      if (refreshRes.ok) {
+        const refreshData = (await refreshRes.json()) as { access: string; refresh?: string }
+        if (refreshData.access) {
+          const newRefresh = refreshData.refresh || refreshToken
+          setStoredTokens({ access: refreshData.access, refresh: newRefresh })
+          return refreshData.access
+        }
+      }
+    } catch {
+      // Network error during refresh attempt
+    }
+
+    // Refresh rejected, revoked, or failed
+    clearStoredAuth()
+    notifyUnauthorized()
+    return null
+  })().finally(() => {
+    refreshPromise = null
+  })
+
+  return refreshPromise
+}
+
 export function getStoredAccessToken(): string | null {
   try {
     return localStorage.getItem(ACCESS_TOKEN_KEY)
@@ -127,44 +176,17 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
   try {
     const res = await fetch(url, { ...options, headers })
 
-    // Handle 401 Unauthorized with automatic token refresh attempt
+    // Handle 401 Unauthorized with centralized concurrent token refresh attempt (SEC-08)
     if (res.status === 401 && !options._isRetry && !endpoint.startsWith('/auth/')) {
-      const refreshToken = getStoredRefreshToken()
-      if (refreshToken) {
-        try {
-          const refreshRes = await fetch(`${API_BASE}/auth/refresh/`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-            },
-            body: JSON.stringify({ refresh: refreshToken }),
-          })
-
-          if (refreshRes.ok) {
-            const refreshData = (await refreshRes.json()) as { access: string }
-            if (refreshData.access) {
-              setStoredTokens({ access: refreshData.access, refresh: refreshToken })
-              // Retry original request with the fresh token
-              const retryHeaders = new Headers(options.headers || {})
-              retryHeaders.set('Authorization', `Bearer ${refreshData.access}`)
-              return request<T>(endpoint, {
-                ...options,
-                headers: retryHeaders,
-                _isRetry: true,
-              })
-            }
-          }
-        } catch {
-          // Token refresh network error
-        }
-
-        // Token refresh rejected/expired: clear session and notify subscribers
-        clearStoredAuth()
-        notifyUnauthorized()
-      } else {
-        clearStoredAuth()
-        notifyUnauthorized()
+      const newAccessToken = await executeTokenRefresh()
+      if (newAccessToken) {
+        const retryHeaders = new Headers(options.headers || {})
+        retryHeaders.set('Authorization', `Bearer ${newAccessToken}`)
+        return request<T>(endpoint, {
+          ...options,
+          headers: retryHeaders,
+          _isRetry: true,
+        })
       }
     }
 
@@ -503,16 +525,16 @@ export const api = {
   },
 
   /**
-   * TASK-020: Refreshes access token using refresh token.
+   * TASK-020: Refreshes access token using refresh token, supporting token rotation (SEC-08).
    */
-  async refreshToken(refresh: string): Promise<{ access: string }> {
-    const res = await request<{ access: string }>('/auth/refresh/', {
+  async refreshToken(refresh: string): Promise<{ access: string; refresh?: string }> {
+    const res = await request<{ access: string; refresh?: string }>('/auth/refresh/', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ refresh }),
     })
     if (res.access) {
-      const currentRefresh = getStoredRefreshToken() || refresh
+      const currentRefresh = res.refresh || getStoredRefreshToken() || refresh
       setStoredTokens({ access: res.access, refresh: currentRefresh })
     }
     return res

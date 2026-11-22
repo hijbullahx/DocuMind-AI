@@ -15,11 +15,6 @@ Tests:
 """
 import os
 import sys
-import unittest.mock as mock
-
-for mod in ["celery", "celery.shared_task", "pymupdf", "fitz", "pdfplumber", "easyocr"]:
-    if mod not in sys.modules:
-        sys.modules[mod] = mock.MagicMock()
 
 import django
 os.environ.setdefault("CELERY_TASK_ALWAYS_EAGER", "true")
@@ -169,12 +164,34 @@ class TestAuthenticationAPI:
         res = api_client.get("/api/auth/me/")
         assert res.status_code == status.HTTP_401_UNAUTHORIZED
 
-    def test_logout_endpoint(self, api_client, standard_user):
-        """Logout endpoint returns 200 OK and clean message."""
+    def test_logout_revokes_refresh_token(self, api_client, standard_user):
+        """Logout blacklists the submitted refresh token so it cannot be reused (SEC-05)."""
+        refresh = RefreshToken.for_user(standard_user)
+        refresh_str = str(refresh)
+
+        # 1. Successful logout with valid refresh token
+        api_client.force_authenticate(user=standard_user)
+        res = api_client.post("/api/auth/logout/", data={"refresh": refresh_str}, format="json")
+        assert res.status_code == status.HTTP_200_OK
+        assert "revoked" in res.json().get("message", "").lower()
+
+        # 2. Attempting to use the blacklisted refresh token must now fail with 401
+        refresh_res = api_client.post("/api/auth/refresh/", data={"refresh": refresh_str}, format="json")
+        assert refresh_res.status_code == status.HTTP_401_UNAUTHORIZED
+        assert "blacklisted" in str(refresh_res.json()).lower() or "invalid" in str(refresh_res.json()).lower()
+
+    def test_logout_missing_token_rejected(self, api_client, standard_user):
+        """Logout without refresh token returns 400 Bad Request."""
         api_client.force_authenticate(user=standard_user)
         res = api_client.post("/api/auth/logout/", data={}, format="json")
-        assert res.status_code == status.HTTP_200_OK
-        assert "message" in res.json()
+        assert res.status_code == status.HTTP_400_BAD_REQUEST
+        assert "required" in res.json().get("error", "").lower()
+
+    def test_logout_invalid_token_rejected(self, api_client, standard_user):
+        """Logout with malformed refresh token returns 400 Bad Request."""
+        api_client.force_authenticate(user=standard_user)
+        res = api_client.post("/api/auth/logout/", data={"refresh": "not.a.valid.jwt"}, format="json")
+        assert res.status_code == status.HTTP_400_BAD_REQUEST
 
     def test_health_endpoint_public(self, api_client):
         """Health check endpoint is publicly accessible without any credentials."""

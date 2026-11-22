@@ -83,25 +83,39 @@ class CurrentUserView(APIView):
 class LogoutView(APIView):
     """
     Handles user logout.
-    Acknowledges client logout and optionally blacklists the refresh token if provided.
+    Validates and revokes (blacklists) the provided refresh token so it cannot be reused.
     """
     permission_classes = [AllowAny]
 
     def post(self, request: Request) -> Response:
         refresh_token = request.data.get("refresh")
-        if refresh_token:
-            try:
-                from rest_framework_simplejwt.tokens import RefreshToken
-                token = RefreshToken(refresh_token)
-                token.blacklist()
-            except Exception:
-                # If blacklisting is not configured or token is already invalid, proceed cleanly
-                pass
+        if not refresh_token:
+            return Response(
+                {"error": "Refresh token is required to log out.", "detail": "Missing refresh token in request payload."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        username = request.user.username if request.user and request.user.is_authenticated else "anonymous"
-        logger.info(f"[Auth] Logout completed for user: {username}")
+        try:
+            from rest_framework_simplejwt.tokens import RefreshToken
+            token = RefreshToken(refresh_token)
+            token.blacklist()
+        except TokenError as e:
+            # Token already blacklisted, expired, or malformed
+            return Response(
+                {"error": "Invalid or expired token.", "detail": str(e)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except Exception as e:
+            logger.error(f"[Auth] Unexpected error during token revocation: {e}")
+            return Response(
+                {"error": "Token revocation failed.", "detail": "An unexpected error occurred while revoking the session token."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        username = request.user.username if request.user and request.user.is_authenticated else "operator"
+        logger.info(f"[Auth] Logout and token revocation completed for user: {username}")
         return Response(
-            {"message": "Logged out successfully."},
+            {"message": "Logged out successfully. Refresh token has been revoked."},
             status=status.HTTP_200_OK,
         )
 
