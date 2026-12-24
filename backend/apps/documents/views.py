@@ -214,13 +214,15 @@ class DocumentViewSet(viewsets.ModelViewSet):
     def reprocess(self, request: Request, pk=None) -> Response:
         """
         Triggers safe retry or forced reprocessing of a document.
-        Respects atomic claim and duplicate guard semantics.
+        Atomically transitions eligible documents to QUEUED before enqueuing,
+        respecting atomic claim and duplicate guard semantics.
         """
         doc = self.get_object()
         serializer = DocumentReprocessSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
         force = serializer.validated_data.get("force", False)
+        operator = request.user.username if request.user and request.user.is_authenticated else "operator"
 
         # 1. Guard against competing active processing
         if doc.status == DocumentStatus.PROCESSING:
@@ -244,14 +246,74 @@ class DocumentViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        logger.info(f"[API] Reprocessing requested for doc {doc.id} (force={force}).")
+        # 3. Atomically transition eligible document to QUEUED to prevent race conditions
+        #    and ensure process_document_task can claim FAILED retries cleanly.
+        previous_status = doc.status
+        with transaction.atomic():
+            if force:
+                updated_count = Document.objects.filter(id=doc.id).exclude(
+                    status=DocumentStatus.PROCESSING
+                ).update(
+                    status=DocumentStatus.QUEUED,
+                    validation_status=ValidationStatusChoices.PENDING,
+                    error_message=None,
+                    updated_at=timezone.now(),
+                )
+            else:
+                updated_count = Document.objects.filter(
+                    id=doc.id,
+                    status__in=[DocumentStatus.FAILED, DocumentStatus.QUEUED],
+                ).update(
+                    status=DocumentStatus.QUEUED,
+                    validation_status=ValidationStatusChoices.PENDING,
+                    error_message=None,
+                    updated_at=timezone.now(),
+                )
+
+            if updated_count == 0:
+                doc.refresh_from_db()
+                if doc.status == DocumentStatus.PROCESSING:
+                    return Response(
+                        {
+                            "error": "Document is already being processed.",
+                            "document_id": str(doc.id),
+                            "status": doc.status,
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                return Response(
+                    {
+                        "error": f"Document cannot be reprocessed from current status: {doc.status}.",
+                        "document_id": str(doc.id),
+                        "status": doc.status,
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if previous_status in (
+                DocumentStatus.FAILED,
+                DocumentStatus.SUCCESS,
+                DocumentStatus.PARTIAL_SUCCESS,
+            ):
+                AuditLog.objects.create(
+                    document=doc,
+                    user_id=operator,
+                    action="REPROCESS",
+                    reason=f"Reprocessing requested via API (previous status: {previous_status}, force={force})",
+                )
+
+        logger.info(
+            f"[API] Reprocessing requested for doc {doc.id} by {operator} "
+            f"(previous_status={previous_status}, force={force})."
+        )
         process_document_task.delay(str(doc.id), force=force)
 
+        doc.refresh_from_db()
         return Response(
             {
                 "message": "Document reprocessing successfully initiated.",
                 "document_id": str(doc.id),
-                "status": DocumentStatus.PROCESSING if getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False) else DocumentStatus.QUEUED,
+                "status": doc.status,
                 "force": force,
             },
             status=status.HTTP_202_ACCEPTED,

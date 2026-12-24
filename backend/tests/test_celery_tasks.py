@@ -275,6 +275,44 @@ class TestProcessDocumentTask:
         assert result["success"] is True
         assert "already been successfully processed" in result["message"]
 
+    def test_idempotency_guard_already_partial_success(self):
+        """Tests that a task called on a PARTIAL_SUCCESS document exits early unless forced."""
+        doc = Document.objects.create(
+            filename="partial.pdf",
+            file_type="pdf",
+            status=DocumentStatus.PARTIAL_SUCCESS,
+            validation_status=ValidationStatusChoices.NEEDS_REVIEW,
+        )
+
+        res = process_document_task.delay(str(doc.id), force=False)
+        result = res.get()
+
+        assert result["success"] is True
+        assert result["status"] == DocumentStatus.PARTIAL_SUCCESS
+        assert "already been successfully processed" in result["message"]
+
+    def test_retry_failed_document_without_force_succeeds(self):
+        """A2 regression: process_document_task claims FAILED documents cleanly when force=False."""
+        doc = Document.objects.create(
+            filename="retry_direct.txt",
+            file_type="txt",
+            raw_text="Invoice Number: INV-MOCK-001\nTotal: $110.00\nSubtotal: $100.00\nTax: $10.00",
+            status=DocumentStatus.FAILED,
+            validation_status=ValidationStatusChoices.FAILED,
+            error_message="Previous timeout",
+        )
+
+        res = process_document_task.delay(str(doc.id), force=False, provider="mock")
+        result = res.get()
+
+        assert result["success"] is True
+        assert result["status"] == DocumentStatus.SUCCESS
+        doc.refresh_from_db()
+        assert doc.status == DocumentStatus.SUCCESS
+        assert doc.error_message is None
+        assert doc.extraction.invoice_number == "INV-MOCK-001"
+        assert doc.audit_logs.filter(action="REPROCESS", user_id="celery_worker").exists()
+
     def test_force_reprocessing_creates_audit_log(self):
         """Tests that re-processing a document with force=True logs an AuditLog entry."""
         doc = Document.objects.create(

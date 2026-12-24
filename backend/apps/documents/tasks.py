@@ -190,9 +190,9 @@ def process_document_task(
                 "message": "Document is already being processed.",
             }
 
-        # Rejection: already successfully processed
-        if doc.status == DocumentStatus.SUCCESS:
-            logger.info(f"[Celery] Document {document_id} is already SUCCESS. Skipping.")
+        # Rejection: already successfully processed (including partial success)
+        if doc.status in (DocumentStatus.SUCCESS, DocumentStatus.PARTIAL_SUCCESS):
+            logger.info(f"[Celery] Document {document_id} is already {doc.status}. Skipping.")
             return {
                 "success": True,
                 "document_id": str(doc.id),
@@ -200,11 +200,9 @@ def process_document_task(
                 "message": "Document has already been successfully processed.",
             }
 
-        # Atomic conditional claim: transition from QUEUED (or retry of FAILED) to PROCESSING.
+        # Atomic conditional claim: transition from QUEUED or FAILED to PROCESSING.
         # Uses database-level atomic conditional UPDATE to prevent multi-worker claim races.
-        claimable_statuses = [DocumentStatus.QUEUED]
-        if getattr(self.request, "retries", 0) > 0:
-            claimable_statuses.append(DocumentStatus.FAILED)
+        claimable_statuses = [DocumentStatus.QUEUED, DocumentStatus.FAILED]
 
         claimed_count = Document.objects.filter(
             id=uuid_obj,
@@ -227,7 +225,7 @@ def process_document_task(
                     "status": doc.status,
                     "message": "Document is already being processed.",
                 }
-            elif doc.status == DocumentStatus.SUCCESS:
+            elif doc.status in (DocumentStatus.SUCCESS, DocumentStatus.PARTIAL_SUCCESS):
                 return {
                     "success": True,
                     "document_id": str(doc.id),
@@ -241,6 +239,14 @@ def process_document_task(
                     "status": doc.status,
                     "message": f"Document could not be claimed for processing (current status: {doc.status}).",
                 }
+
+        if previous_status == DocumentStatus.FAILED:
+            AuditLog.objects.create(
+                document=doc,
+                user_id="celery_worker",
+                action="REPROCESS",
+                reason="Retry initiated for previously FAILED document",
+            )
 
     else:
         # force=True: Re-processing requested.

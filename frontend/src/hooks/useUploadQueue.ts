@@ -311,23 +311,75 @@ export function useUploadQueue(onDocumentCompleted?: () => void) {
       const item = queue.find((q) => q.id === id)
       if (!item) return
 
-      if (item.backendId && item.backendStatus === 'FAILED') {
-        // Retry existing backend document via reprocess endpoint
+      if (item.backendId) {
+        // Retry existing backend document via reprocess endpoint.
+        // Pipeline FAILED / QUEUED items use safe retry (force=false);
+        // already-ingested documents whose validation failed require force=true.
+        const needsForce =
+          item.backendStatus === 'SUCCESS' || item.backendStatus === 'PARTIAL_SUCCESS'
         try {
-          await api.reprocessDocument(item.backendId, false)
-          setQueue((prev) =>
-            prev.map((q) =>
-              q.id === id
-                ? {
-                    ...q,
-                    clientStatus: 'QUEUED',
-                    backendStatus: 'QUEUED',
-                    errorMessage: null,
-                    retryCount: q.retryCount + 1,
-                  }
-                : q
+          const reprocessRes = await api.reprocessDocument(item.backendId, needsForce)
+
+          // If backend ran synchronously (e.g., eager mode) and already reached a terminal state,
+          // fetch full status immediately so validationStatus and errorMessage stay accurate.
+          if (
+            reprocessRes.status === 'SUCCESS' ||
+            reprocessRes.status === 'PARTIAL_SUCCESS' ||
+            reprocessRes.status === 'FAILED'
+          ) {
+            const statusRes = await api.getDocumentStatus(item.backendId)
+            let nextClientStatus: QueueItem['clientStatus'] = 'QUEUED'
+            let nextErrorMessage = statusRes.error_message || null
+
+            if (statusRes.status === 'FAILED') {
+              nextClientStatus = 'FAILED'
+              nextErrorMessage = nextErrorMessage || 'Processing failed in Celery pipeline.'
+            } else if (statusRes.validation_status === 'VERIFIED') {
+              nextClientStatus = 'SUCCESS'
+            } else if (statusRes.validation_status === 'NEEDS_REVIEW') {
+              nextClientStatus = 'NEEDS_REVIEW'
+            } else if (statusRes.validation_status === 'FAILED') {
+              nextClientStatus = 'FAILED'
+              nextErrorMessage = nextErrorMessage || 'Validation checks failed on this document.'
+            } else {
+              nextClientStatus = 'SUCCESS'
+            }
+
+            setQueue((prev) =>
+              prev.map((q) =>
+                q.id === id
+                  ? {
+                      ...q,
+                      clientStatus: nextClientStatus,
+                      backendStatus: statusRes.status,
+                      validationStatus: statusRes.validation_status,
+                      errorMessage: nextErrorMessage,
+                      completedAt: Date.now(),
+                      retryCount: q.retryCount + 1,
+                    }
+                  : q
+              )
             )
-          )
+            if (onDocumentCompleted) {
+              onDocumentCompleted()
+            }
+          } else {
+            setQueue((prev) =>
+              prev.map((q) =>
+                q.id === id
+                  ? {
+                      ...q,
+                      clientStatus: reprocessRes.status === 'PROCESSING' ? 'PROCESSING' : 'QUEUED',
+                      backendStatus: reprocessRes.status,
+                      validationStatus: 'PENDING',
+                      errorMessage: null,
+                      completedAt: undefined,
+                      retryCount: q.retryCount + 1,
+                    }
+                  : q
+              )
+            )
+          }
           addNotification(`Reprocessing initiated for ${item.filename}.`, 'info')
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : 'Failed to trigger reprocessing.'
@@ -359,7 +411,7 @@ export function useUploadQueue(onDocumentCompleted?: () => void) {
         )
       }
     },
-    [queue, addNotification]
+    [queue, addNotification, onDocumentCompleted]
   )
 
   /**

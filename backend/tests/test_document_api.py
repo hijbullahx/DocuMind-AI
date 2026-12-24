@@ -409,7 +409,7 @@ class TestDocumentReprocessAPI(BaseAPITest):
     """Verifies retry and forced reprocessing semantics and concurrency guards."""
 
     def test_reprocess_failed_document_success(self, client):
-        """Tests retrying a FAILED document initiates reprocessing."""
+        """Tests retrying a FAILED document transitions DB state to QUEUED and initiates reprocessing."""
         doc = Document.objects.create(
             filename="failed_doc.pdf",
             file_type="pdf",
@@ -422,7 +422,104 @@ class TestDocumentReprocessAPI(BaseAPITest):
 
         assert response.status_code == status.HTTP_202_ACCEPTED
         assert response.data["document_id"] == str(doc.id)
+        assert response.data["status"] == DocumentStatus.QUEUED
         mock_task.assert_called_once_with(str(doc.id), force=False)
+
+        doc.refresh_from_db()
+        assert doc.status == DocumentStatus.QUEUED
+        assert doc.error_message is None
+        assert doc.audit_logs.filter(action="REPROCESS").exists()
+
+    def test_reprocess_failed_document_executes_real_task_end_to_end(self, client):
+        """
+        P0-2 / A2 regression test: POST /api/documents/{id}/reprocess/ with force=False on a FAILED
+        document must execute the REAL process_document_task (not a mocked .delay) and transition
+        FAILED -> QUEUED -> PROCESSING -> SUCCESS with persisted extraction and audit trail.
+        """
+        import json
+        from apps.extraction.llm_client import MockLLMProvider
+
+        canned_invoice = json.dumps({
+            "invoice_number": "INV-RETRY-2026",
+            "invoice_date": "2026-01-15",
+            "due_date": "2026-02-15",
+            "supplier_name": "Retry Supplier Co",
+            "supplier_address": "100 Recovery Lane",
+            "customer_name": "Acme Buyer LLC",
+            "customer_address": "200 Client Ave",
+            "subtotal": "200.00",
+            "tax": "20.00",
+            "total": "220.00",
+            "currency": "USD",
+            "line_items": [
+                {
+                    "description": "Audit Advisory",
+                    "quantity": "2",
+                    "unit_price": "100.00",
+                    "amount": "200.00",
+                }
+            ],
+            "raw_text_evidence": {
+                "invoice_number": "INV-RETRY-2026",
+                "total": "220.00",
+            },
+        })
+
+        doc = Document.objects.create(
+            filename="failed_retry_real.txt",
+            file_type="txt",
+            raw_text="Invoice Number: INV-RETRY-2026\nSupplier: Retry Supplier Co\nTotal: $220.00",
+            status=DocumentStatus.FAILED,
+            validation_status=ValidationStatusChoices.FAILED,
+            error_message="Previous transient provider timeout",
+        )
+
+        # Do NOT mock process_document_task.delay — run the real Celery task in eager mode.
+        with patch(
+            "apps.documents.tasks._get_llm_provider",
+            return_value=MockLLMProvider(canned_response=canned_invoice),
+        ):
+            response = client.post(
+                f"/api/documents/{doc.id}/reprocess/",
+                {"force": False},
+                format="json",
+            )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert response.data["document_id"] == str(doc.id)
+        assert response.data["status"] == DocumentStatus.SUCCESS
+        assert response.data["force"] is False
+
+        doc.refresh_from_db()
+        assert doc.status == DocumentStatus.SUCCESS
+        assert doc.validation_status == ValidationStatusChoices.VERIFIED
+        assert doc.error_message is None
+        assert doc.extraction.invoice_number == "INV-RETRY-2026"
+        assert doc.extraction.total == Decimal("220.00")
+        assert doc.extraction.line_items.count() == 1
+
+        audit = doc.audit_logs.filter(action="REPROCESS").first()
+        assert audit is not None
+        assert audit.user_id == "api_operator"
+        assert "previous status: FAILED" in audit.reason
+
+    def test_reprocess_partial_success_requires_force(self, client):
+        """Tests PARTIAL_SUCCESS rejects force=False with 400 and allows force=True."""
+        doc = Document.objects.create(
+            filename="partial.pdf",
+            file_type="pdf",
+            status=DocumentStatus.PARTIAL_SUCCESS,
+            validation_status=ValidationStatusChoices.NEEDS_REVIEW,
+        )
+
+        resp_no_force = client.post(f"/api/documents/{doc.id}/reprocess/", {"force": False}, format="json")
+        assert resp_no_force.status_code == status.HTTP_400_BAD_REQUEST
+
+        with patch("apps.documents.views.process_document_task.delay") as mock_task:
+            resp_force = client.post(f"/api/documents/{doc.id}/reprocess/", {"force": True}, format="json")
+
+        assert resp_force.status_code == status.HTTP_202_ACCEPTED
+        mock_task.assert_called_once_with(str(doc.id), force=True)
 
     def test_reprocess_success_document_without_force_rejected(self, client):
         """Tests that re-processing a SUCCESS document without force=true is rejected with 400."""

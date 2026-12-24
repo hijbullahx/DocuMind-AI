@@ -222,6 +222,37 @@ describe('TASK-015: Retry & Safe Queue Removal Semantics', () => {
     assert.equal(retried.retryCount, 1)
   })
 
+  it('determines safe vs forced reprocess flag for backend-persisted retry items (A2)', () => {
+    const pipelineFailedItem: QueueItem = {
+      id: 'test-backend-failed',
+      backendId: '11111111-1111-1111-1111-111111111111',
+      file: new File(['content'], 'failed.pdf'),
+      filename: 'failed.pdf',
+      fileSizeBytes: 120,
+      fileType: 'pdf',
+      clientStatus: 'FAILED',
+      backendStatus: 'FAILED',
+      validationStatus: 'FAILED',
+      uploadProgress: 100,
+      errorMessage: 'OCR timeout',
+      retryCount: 0,
+    }
+
+    const validationFailedItem: QueueItem = {
+      ...pipelineFailedItem,
+      id: 'test-validation-failed',
+      backendStatus: 'SUCCESS',
+      validationStatus: 'FAILED',
+      errorMessage: 'Math mismatch',
+    }
+
+    const needsForceFor = (item: QueueItem) =>
+      item.backendStatus === 'SUCCESS' || item.backendStatus === 'PARTIAL_SUCCESS'
+
+    assert.equal(needsForceFor(pipelineFailedItem), false)
+    assert.equal(needsForceFor(validationFailedItem), true)
+  })
+
   it('clearing completed queue leaves pending and in-flight items intact', () => {
     const queue: QueueItem[] = [
       { id: '1', filename: 'a.pdf', clientStatus: 'SUCCESS', uploadProgress: 100, file: new File([], 'a.pdf'), fileSizeBytes: 10, fileType: 'pdf', retryCount: 0 },
