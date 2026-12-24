@@ -180,6 +180,70 @@ class TestDocumentUploadAPI(BaseAPITest):
         assert doc.validation_status == ValidationStatusChoices.PENDING
         assert doc.error_message is None
 
+    def test_upload_broker_down_returns_503_and_retryable_failed_state(self, client):
+        """
+        P0-3 / A3 regression test: When Celery/Redis broker is down on upload,
+        API must NOT return 500 or leave an orphan QUEUED row; it must transition
+        the saved Document to FAILED (retryable), return 503, and allow recovery
+        via POST /reprocess/ once the broker recovers.
+        """
+        import json
+        from apps.extraction.llm_client import MockLLMProvider
+
+        raw_text = "Invoice INV-BROKER-503\nSupplier: Broker Test Co\nTotal: $110.00"
+        with patch(
+            "apps.documents.views.process_document_task.delay",
+            side_effect=ConnectionError("Error 111 connecting to localhost:6379. Connection refused."),
+        ):
+            response = client.post("/api/documents/", {"raw_text": raw_text}, format="json")
+
+        assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        assert response.data["status"] == DocumentStatus.FAILED
+        assert response.data["retryable"] is True
+        assert response.data["document_id"] == response.data["id"]
+        assert "broker" in response.data["error"].lower()
+
+        # Verify ZERO orphan QUEUED rows remain
+        assert Document.objects.filter(status=DocumentStatus.QUEUED).count() == 0
+
+        doc = Document.objects.get(id=response.data["id"])
+        assert doc.status == DocumentStatus.FAILED
+        assert doc.metadata.get("enqueue_failed") is True
+        assert "Connection refused" in doc.metadata.get("enqueue_error", "")
+
+        # Verify recovery once broker comes back: reprocess succeeds end-to-end
+        canned_invoice = json.dumps({
+            "invoice_number": "INV-BROKER-503",
+            "invoice_date": "2026-01-15",
+            "due_date": "2026-02-15",
+            "supplier_name": "Broker Test Co",
+            "supplier_address": "1 Queue St",
+            "customer_name": "Buyer Corp",
+            "customer_address": "2 Recovery Ave",
+            "subtotal": "100.00",
+            "tax": "10.00",
+            "total": "110.00",
+            "currency": "USD",
+            "line_items": [
+                {"description": "Service", "quantity": "1", "unit_price": "100.00", "amount": "100.00"}
+            ],
+            "raw_text_evidence": {"invoice_number": "INV-BROKER-503", "total": "110.00"},
+        })
+        with patch(
+            "apps.documents.tasks._get_llm_provider",
+            return_value=MockLLMProvider(canned_response=canned_invoice),
+        ):
+            retry_resp = client.post(f"/api/documents/{doc.id}/reprocess/", {"force": False}, format="json")
+
+        assert retry_resp.status_code == status.HTTP_202_ACCEPTED
+        assert retry_resp.data["status"] == DocumentStatus.SUCCESS
+        doc.refresh_from_db()
+        assert doc.status == DocumentStatus.SUCCESS
+        assert doc.metadata.get("enqueue_failed") is None
+        assert doc.metadata.get("is_mock") is True
+        assert doc.validation_status == ValidationStatusChoices.NEEDS_REVIEW
+        assert doc.extraction.invoice_number == "INV-BROKER-503"
+
 
 # =========================================================================
 # 2. Document List & Pagination API Tests (GET /api/documents/)
@@ -492,11 +556,24 @@ class TestDocumentReprocessAPI(BaseAPITest):
 
         doc.refresh_from_db()
         assert doc.status == DocumentStatus.SUCCESS
-        assert doc.validation_status == ValidationStatusChoices.VERIFIED
+        assert doc.validation_status == ValidationStatusChoices.NEEDS_REVIEW
+        assert doc.metadata.get("is_mock") is True
+        assert doc.validation_errors.filter(rule_id="MOCK_EXTRACTION_USED").exists()
         assert doc.error_message is None
         assert doc.extraction.invoice_number == "INV-RETRY-2026"
         assert doc.extraction.total == Decimal("220.00")
         assert doc.extraction.line_items.count() == 1
+
+        # Verify API exposes is_mock flag in both list and detail endpoints (A4)
+        detail_resp = client.get(f"/api/documents/{doc.id}/")
+        assert detail_resp.status_code == status.HTTP_200_OK
+        assert detail_resp.data["is_mock"] is True
+        assert detail_resp.data["extraction_provider"] == "mock"
+
+        list_resp = client.get("/api/documents/")
+        assert list_resp.status_code == status.HTTP_200_OK
+        matched_row = next(r for r in list_resp.data["results"] if r["id"] == str(doc.id))
+        assert matched_row["is_mock"] is True
 
         audit = doc.audit_logs.filter(action="REPROCESS").first()
         assert audit is not None
@@ -560,6 +637,35 @@ class TestDocumentReprocessAPI(BaseAPITest):
         response = client.post(f"/api/documents/{doc.id}/reprocess/", {"force": True}, format="json")
         assert response.status_code == status.HTTP_409_CONFLICT
         assert "already being processed" in response.data["error"]
+
+    def test_reprocess_broker_down_returns_503_and_leaves_retryable_failed(self, client):
+        """
+        P0-3 / A3 regression test: When broker is down on reprocess,
+        API returns 503 (not 500) and reverts the document to retryable FAILED state
+        instead of leaving an orphan QUEUED document.
+        """
+        doc = Document.objects.create(
+            filename="reprocess_broker_down.pdf",
+            file_type="pdf",
+            status=DocumentStatus.FAILED,
+            error_message="Initial failure",
+        )
+
+        with patch(
+            "apps.documents.views.process_document_task.delay",
+            side_effect=ConnectionError("Redis connection refused"),
+        ):
+            response = client.post(f"/api/documents/{doc.id}/reprocess/", {"force": False}, format="json")
+
+        assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        assert response.data["status"] == DocumentStatus.FAILED
+        assert response.data["retryable"] is True
+        assert response.data["document_id"] == str(doc.id)
+
+        doc.refresh_from_db()
+        assert doc.status == DocumentStatus.FAILED
+        assert doc.metadata.get("enqueue_failed") is True
+        assert Document.objects.filter(status=DocumentStatus.QUEUED).count() == 0
 
 
 # =========================================================================

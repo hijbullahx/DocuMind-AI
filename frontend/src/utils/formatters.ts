@@ -105,3 +105,23 @@ export function checkMathEquality(
     matches: Math.abs(diff) <= tolerance,
   }
 }
+
+export function isMockDocument(doc: {
+  is_mock?: boolean
+  extraction_provider?: string | null
+  metadata?: Record<string, unknown> | null
+  extraction?: { llm_model?: string | null } | null
+} | null | undefined): boolean {
+  if (!doc) return false
+  if (doc.is_mock === true) return true
+  if (String(doc.extraction_provider || '').toLowerCase() === 'mock') return true
+  const meta = doc.metadata
+  if (meta && (meta.is_mock === true || meta.extraction_mode === 'mock' || String(meta.extraction_provider || '').toLowerCase() === 'mock')) {
+    return true
+  }
+  const model = doc.extraction?.llm_model
+  if (typeof model === 'string' && model.toLowerCase().startsWith('mock')) {
+    return true
+  }
+  return false
+}

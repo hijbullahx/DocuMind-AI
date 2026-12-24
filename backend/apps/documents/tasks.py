@@ -42,9 +42,11 @@ from apps.extraction.llm_client import (
     BaseLLMProvider,
     ExtractionResultStatus,
     GeminiProvider,
+    LLMConfigurationError,
     LLMExtractionClient,
     MockLLMProvider,
     OpenAIProvider,
+    assert_mock_provider_allowed,
 )
 from apps.extraction.schemas import InvoiceExtraction as PydanticInvoiceExtraction
 from apps.ingestion.base import ExtractionStatus
@@ -55,52 +57,40 @@ from apps.validation.engine import ValidationEngine
 logger = logging.getLogger(__name__)
 
 
-DEFAULT_MOCK_INVOICE_JSON = json.dumps({
-    "invoice_number": "INV-MOCK-001",
-    "invoice_date": "2024-05-01",
-    "due_date": "2024-05-31",
-    "supplier_name": "Mock Supplier LLC",
-    "supplier_address": "123 Mock Street, Suite 100",
-    "customer_name": "Mock Customer Inc",
-    "customer_address": "456 Client Ave",
-    "subtotal": "100.00",
-    "tax": "10.00",
-    "total": "110.00",
-    "currency": "USD",
-    "line_items": [
-        {
-            "description": "Consulting Services",
-            "quantity": "2",
-            "unit_price": "50.00",
-            "amount": "100.00",
-        }
-    ],
-    "raw_text_evidence": {
-        "invoice_number": "INV-MOCK-001",
-        "total": "110.00",
-    },
-})
-
-
 def _get_llm_provider(
     provider_name: Optional[Union[str, BaseLLMProvider]],
     canned_response: Optional[str] = None,
 ) -> Optional[BaseLLMProvider]:
-    """Resolves the LLM provider instance from a string name or returns an explicit provider instance."""
-    mock_canned = canned_response or DEFAULT_MOCK_INVOICE_JSON
-
+    """
+    Resolves the LLM provider instance from a string name or returns an explicit provider instance.
+    A4 safety rules:
+    - Refuses mock provider when DEBUG=False unless DOCUMIND_ALLOW_MOCK_LLM=True.
+    - Never fabricates canned invoice fields (e.g. INV-MOCK-001) in the production task path:
+      if mock is explicitly enabled without a test-injected canned_response, returns an empty
+      JSON object '{}' so downstream validation flags missing fields instead of faking data.
+    """
     if provider_name is None:
         configured = os.environ.get("DOCUMIND_LLM_PROVIDER", "").strip().lower()
         if configured == "mock":
-            return MockLLMProvider(canned_response=mock_canned)
+            assert_mock_provider_allowed()
+            return MockLLMProvider(
+                model_name="mock-demo",
+                canned_response=canned_response if canned_response is not None else "{}",
+            )
         return None  # Let LLMExtractionClient use default settings
 
     if isinstance(provider_name, BaseLLMProvider):
+        if provider_name.provider_name == "mock":
+            assert_mock_provider_allowed()
         return provider_name
 
     p_str = str(provider_name).strip().lower()
     if p_str == "mock":
-        return MockLLMProvider(canned_response=mock_canned)
+        assert_mock_provider_allowed()
+        return MockLLMProvider(
+            model_name="mock-demo",
+            canned_response=canned_response if canned_response is not None else "{}",
+        )
     elif p_str == "gemini":
         return GeminiProvider()
     elif p_str == "openai":
@@ -354,8 +344,25 @@ def process_document_task(
 
         # 4. Stage 2: AI Financial Extraction
         logger.info(f"[Celery] Extracting financial entities for doc {doc.id}")
-        provider_instance = _get_llm_provider(provider, canned_response=canned_response)
-        llm_client = LLMExtractionClient(provider=provider_instance)
+        try:
+            provider_instance = _get_llm_provider(provider, canned_response=canned_response)
+            llm_client = LLMExtractionClient(provider=provider_instance)
+            if llm_client.provider.provider_name == "mock":
+                assert_mock_provider_allowed()
+        except LLMConfigurationError as cfg_exc:
+            err_msg = str(cfg_exc)
+            logger.error(f"[Celery] LLM configuration error for doc {doc.id}: {err_msg}")
+            doc.status = DocumentStatus.FAILED
+            doc.validation_status = ValidationStatusChoices.FAILED
+            doc.error_message = err_msg
+            doc.save(update_fields=["status", "validation_status", "error_message", "updated_at"])
+            return {
+                "success": False,
+                "document_id": str(doc.id),
+                "status": doc.status,
+                "error_code": "CONFIG_ERROR",
+                "error": err_msg,
+            }
 
         extraction_result = llm_client.extract(doc.raw_text)
 
@@ -369,6 +376,7 @@ def process_document_task(
             return {"success": False, "document_id": str(doc.id), "status": doc.status, "error": err_msg}
 
         extracted_invoice = extraction_result.invoice
+        is_mock_extraction = (extraction_result.provider == "mock")
 
         # 5. Stage 3: Deterministic Financial Validation & Duplicate Check
         logger.info(f"[Celery] Validating extracted data for doc {doc.id}")
@@ -388,6 +396,13 @@ def process_document_task(
 
         # 6. Stage 4: Atomic Database Persistence
         with transaction.atomic():
+            # Record extraction provenance in document metadata
+            doc_meta = dict(doc.metadata or {})
+            doc_meta["is_mock"] = is_mock_extraction
+            doc_meta["extraction_provider"] = extraction_result.provider
+            doc_meta["extraction_mode"] = "mock" if is_mock_extraction else "live"
+            doc.metadata = doc_meta
+
             # Update or create InvoiceExtraction
             invoice_rec, _ = ModelInvoiceExtraction.objects.update_or_create(
                 document=doc,
@@ -437,8 +452,26 @@ def process_document_task(
                     difference=issue.difference,
                 )
 
+            # A4: Mock extractions must always be explicitly flagged and never auto-verified
+            final_validation_status = validation_result.status.value
+            warnings_count = len(validation_result.warnings)
+            if is_mock_extraction:
+                ModelValidationError.objects.create(
+                    document=doc,
+                    rule_id="MOCK_EXTRACTION_USED",
+                    field="extraction",
+                    message=(
+                        "Simulated mock LLM provider was used; extracted values are not from a live "
+                        "AI model and require human verification."
+                    ),
+                    severity=ValidationSeverityChoices.WARNING,
+                )
+                warnings_count += 1
+                if final_validation_status == ValidationStatusChoices.VERIFIED:
+                    final_validation_status = ValidationStatusChoices.NEEDS_REVIEW
+
             # Update final Document state
-            doc.validation_status = validation_result.status.value
+            doc.validation_status = final_validation_status
             doc.status = DocumentStatus.SUCCESS
             doc.error_message = None
             doc.save(
@@ -462,8 +495,8 @@ def process_document_task(
 
         logger.info(
             f"[Celery] Successfully processed doc {doc.id}: status={doc.status}, "
-            f"validation_status={doc.validation_status}, errors={len(validation_result.errors)}, "
-            f"warnings={len(validation_result.warnings)}"
+            f"validation_status={doc.validation_status}, is_mock={is_mock_extraction}, "
+            f"errors={len(validation_result.errors)}, warnings={warnings_count}"
         )
         return {
             "success": True,
@@ -471,8 +504,10 @@ def process_document_task(
             "status": doc.status,
             "validation_status": doc.validation_status,
             "invoice_number": extracted_invoice.invoice_number,
+            "is_mock": is_mock_extraction,
+            "provider": extraction_result.provider,
             "errors_count": len(validation_result.errors),
-            "warnings_count": len(validation_result.warnings),
+            "warnings_count": warnings_count,
         }
 
     except Exception as exc:
@@ -585,3 +620,34 @@ def reconcile_documents_task(
         "unmatched_items": result.unmatched_items_count,
         "summary": result.summary,
     }
+
+
+def enqueue_reconciliation_task(
+    doc_a_id: str,
+    doc_b_id: str,
+    tolerance: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Safe broker-resilient wrapper for asynchronously dispatching reconcile_documents_task.
+    Catches broker/connection failures cleanly and returns a structured retryable response
+    instead of raising an unhandled 500 error.
+    (Note: CrossReconciliationViewSet currently executes synchronously inside a DB transaction;
+    any async caller should invoke this wrapper.)
+    """
+    try:
+        async_result = reconcile_documents_task.delay(str(doc_a_id), str(doc_b_id), tolerance=tolerance)
+        return {
+            "enqueued": True,
+            "task_id": getattr(async_result, "id", None),
+            "retryable": False,
+        }
+    except Exception as exc:
+        logger.error(
+            f"[Celery] Failed to enqueue reconcile_documents_task for ({doc_a_id}, {doc_b_id}): {exc}"
+        )
+        return {
+            "enqueued": False,
+            "retryable": True,
+            "error": "Background task broker is unavailable for reconciliation. Please retry shortly.",
+            "detail": str(exc),
+        }

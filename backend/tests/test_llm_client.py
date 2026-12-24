@@ -585,8 +585,47 @@ class TestConfigurationAndSecretsSafety:
 
     def test_mock_provider_discovered_via_env(self, monkeypatch):
         monkeypatch.setenv("DOCUMIND_LLM_PROVIDER", "mock")
+        monkeypatch.setenv("DJANGO_DEBUG", "True")
         client = LLMExtractionClient()
         assert client.provider.provider_name == "mock"
+
+    def test_mock_provider_refused_in_production_without_allow_flag(self, monkeypatch):
+        """A4 regression: mock provider must be refused when DEBUG=False unless DOCUMIND_ALLOW_MOCK_LLM=True."""
+        from contextlib import nullcontext
+        from django.conf import settings as django_settings
+        from django.test import override_settings
+
+        monkeypatch.setenv("DOCUMIND_LLM_PROVIDER", "mock")
+        monkeypatch.setenv("DJANGO_DEBUG", "False")
+        monkeypatch.setenv("DOCUMIND_ALLOW_MOCK_LLM", "False")
+
+        ctx = (
+            override_settings(DEBUG=False, DOCUMIND_ALLOW_MOCK_LLM=False)
+            if django_settings.configured
+            else nullcontext()
+        )
+        with ctx:
+            with pytest.raises(LLMConfigurationError, match="Mock LLM provider is disabled when DEBUG=False"):
+                LLMExtractionClient()
+
+    def test_mock_provider_allowed_in_production_when_explicit_flag_set(self, monkeypatch):
+        """A4 regression: explicit DOCUMIND_ALLOW_MOCK_LLM=True allows mock even when DEBUG=False."""
+        from contextlib import nullcontext
+        from django.conf import settings as django_settings
+        from django.test import override_settings
+
+        monkeypatch.setenv("DOCUMIND_LLM_PROVIDER", "mock")
+        monkeypatch.setenv("DJANGO_DEBUG", "False")
+        monkeypatch.setenv("DOCUMIND_ALLOW_MOCK_LLM", "True")
+
+        ctx = (
+            override_settings(DEBUG=False, DOCUMIND_ALLOW_MOCK_LLM=True)
+            if django_settings.configured
+            else nullcontext()
+        )
+        with ctx:
+            client = LLMExtractionClient()
+            assert client.provider.provider_name == "mock"
 
 
 class TestPromptBoundaryAndUntrustedInput:

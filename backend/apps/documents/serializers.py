@@ -108,8 +108,22 @@ class InvoiceExtractionSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+def _resolve_is_mock_document(doc: Document) -> bool:
+    """Returns True if document metadata or extraction model indicates simulated mock extraction."""
+    meta = doc.metadata or {}
+    if meta.get("is_mock") is True or meta.get("extraction_mode") == "mock":
+        return True
+    if str(meta.get("extraction_provider") or "").lower() == "mock":
+        return True
+    extraction = getattr(doc, "extraction", None)
+    if extraction and str(extraction.llm_model or "").lower().startswith("mock"):
+        return True
+    return False
+
+
 class DocumentListSerializer(serializers.ModelSerializer):
     """Lightweight serializer for document listing, status, and summary display."""
+    is_mock = serializers.SerializerMethodField()
 
     class Meta:
         model = Document
@@ -121,11 +135,15 @@ class DocumentListSerializer(serializers.ModelSerializer):
             "page_count",
             "status",
             "validation_status",
+            "is_mock",
             "error_message",
             "created_at",
             "updated_at",
         ]
         read_only_fields = fields
+
+    def get_is_mock(self, obj: Document) -> bool:
+        return _resolve_is_mock_document(obj)
 
 
 class DocumentDetailSerializer(serializers.ModelSerializer):
@@ -133,6 +151,8 @@ class DocumentDetailSerializer(serializers.ModelSerializer):
     extraction = InvoiceExtractionSerializer(read_only=True)
     validation_errors = ValidationErrorSerializer(many=True, read_only=True)
     audit_logs = AuditLogSerializer(many=True, read_only=True)
+    is_mock = serializers.SerializerMethodField()
+    extraction_provider = serializers.SerializerMethodField()
 
     class Meta:
         model = Document
@@ -144,6 +164,8 @@ class DocumentDetailSerializer(serializers.ModelSerializer):
             "page_count",
             "status",
             "validation_status",
+            "is_mock",
+            "extraction_provider",
             "error_message",
             "raw_text",
             "metadata",
@@ -154,6 +176,15 @@ class DocumentDetailSerializer(serializers.ModelSerializer):
             "audit_logs",
         ]
         read_only_fields = fields
+
+    def get_is_mock(self, obj: Document) -> bool:
+        return _resolve_is_mock_document(obj)
+
+    def get_extraction_provider(self, obj: Document) -> Optional[str]:
+        meta = obj.metadata or {}
+        if meta.get("extraction_provider"):
+            return str(meta["extraction_provider"])
+        return "mock" if _resolve_is_mock_document(obj) else None
 
 
 class DocumentStatusSerializer(serializers.ModelSerializer):

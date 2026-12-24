@@ -33,6 +33,40 @@ class LLMConfigurationError(Exception):
     pass
 
 
+def is_mock_provider_allowed() -> bool:
+    """
+    Returns True only when running in local debug mode (DEBUG=True) OR when
+    DOCUMIND_ALLOW_MOCK_LLM is explicitly enabled.
+    Prevents simulated/mock extractions from silently executing in production.
+    """
+    debug_flag: Optional[bool] = None
+    allow_mock_flag: Optional[bool] = None
+
+    try:
+        from django.conf import settings as django_settings
+        if django_settings.configured:
+            debug_flag = bool(getattr(django_settings, "DEBUG", False))
+            allow_mock_flag = bool(getattr(django_settings, "DOCUMIND_ALLOW_MOCK_LLM", False))
+    except Exception:
+        pass
+
+    if debug_flag is None:
+        debug_flag = os.getenv("DJANGO_DEBUG", "True").strip().lower() in ("true", "1", "yes")
+    if allow_mock_flag is None:
+        allow_mock_flag = os.getenv("DOCUMIND_ALLOW_MOCK_LLM", "False").strip().lower() in ("true", "1", "yes")
+
+    return debug_flag or allow_mock_flag
+
+
+def assert_mock_provider_allowed() -> None:
+    """Raises LLMConfigurationError if MockLLMProvider is requested outside allowed modes."""
+    if not is_mock_provider_allowed():
+        raise LLMConfigurationError(
+            "Mock LLM provider is disabled when DEBUG=False. Configure GEMINI_API_KEY or "
+            "OPENAI_API_KEY, or explicitly set DOCUMIND_ALLOW_MOCK_LLM=True for controlled testing."
+        )
+
+
 class ExtractionResultStatus(str, Enum):
     """Status outcomes for an LLM extraction attempt."""
     SUCCESS = "SUCCESS"
@@ -646,7 +680,8 @@ class LLMExtractionClient:
         pref = os.getenv("DOCUMIND_LLM_PROVIDER", "").lower().strip()
 
         if pref == "mock":
-            return MockLLMProvider()
+            assert_mock_provider_allowed()
+            return MockLLMProvider(model_name="mock-demo")
 
         if pref == "openai" or (not pref and os.getenv("OPENAI_API_KEY")):
             return OpenAIProvider()

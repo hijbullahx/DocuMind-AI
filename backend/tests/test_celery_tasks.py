@@ -37,12 +37,56 @@ from apps.documents.models import (
     ValidationStatusChoices,
 )
 from apps.documents.tasks import (
-    DEFAULT_MOCK_INVOICE_JSON,
     process_document_task,
     reconcile_documents_task,
 )
-from apps.extraction.llm_client import MockLLMProvider
+from apps.extraction.llm_client import (
+    BaseLLMProvider,
+    MockLLMProvider,
+    ProviderRawResponse,
+)
 from documind.celery import app as celery_app
+
+TEST_SAMPLE_INVOICE_JSON = json.dumps({
+    "invoice_number": "INV-TEST-001",
+    "invoice_date": "2024-05-01",
+    "due_date": "2024-05-31",
+    "supplier_name": "Test Supplier LLC",
+    "supplier_address": "123 Test Street, Suite 100",
+    "customer_name": "Test Customer Inc",
+    "customer_address": "456 Client Ave",
+    "subtotal": "100.00",
+    "tax": "10.00",
+    "total": "110.00",
+    "currency": "USD",
+    "line_items": [
+        {
+            "description": "Consulting Services",
+            "quantity": "2",
+            "unit_price": "50.00",
+            "amount": "100.00",
+        }
+    ],
+    "raw_text_evidence": {
+        "invoice_number": "INV-TEST-001",
+        "total": "110.00",
+    },
+})
+
+
+class _StubLiveProvider(BaseLLMProvider):
+    """Test-only non-mock provider stub for exercising live VERIFIED pipeline paths."""
+
+    def __init__(self, canned_response: str = TEST_SAMPLE_INVOICE_JSON):
+        super().__init__(model_name="gemini-1.5-flash")
+        self._canned_response = canned_response
+
+    @property
+    def provider_name(self) -> str:
+        return "gemini"
+
+    def generate(self, messages, json_schema=None, timeout=None) -> ProviderRawResponse:
+        return ProviderRawResponse(content=self._canned_response)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -105,28 +149,31 @@ class TestProcessDocumentTask:
         doc = Document.objects.create(
             filename="invoice_sample.txt",
             file_type="txt",
-            raw_text="Invoice Number: INV-MOCK-001\nTotal: $110.00\nSubtotal: $100.00\nTax: $10.00",
+            raw_text="Invoice Number: INV-TEST-001\nTotal: $110.00\nSubtotal: $100.00\nTax: $10.00",
             status=DocumentStatus.QUEUED,
         )
 
-        res = process_document_task.delay(str(doc.id), provider="mock")
-        result_data = res.get()
+        with patch("apps.documents.tasks._get_llm_provider", return_value=_StubLiveProvider()):
+            res = process_document_task.delay(str(doc.id))
+            result_data = res.get()
 
         assert result_data["success"] is True
         assert result_data["status"] == DocumentStatus.SUCCESS
         assert result_data["validation_status"] == ValidationStatusChoices.VERIFIED
-        assert result_data["invoice_number"] == "INV-MOCK-001"
+        assert result_data["invoice_number"] == "INV-TEST-001"
+        assert result_data["is_mock"] is False
 
         # Check DB updates
         doc.refresh_from_db()
         assert doc.status == DocumentStatus.SUCCESS
         assert doc.validation_status == ValidationStatusChoices.VERIFIED
         assert doc.error_message is None
+        assert doc.metadata.get("is_mock") is False
 
         # Check InvoiceExtraction persistence
         extraction = doc.extraction
-        assert extraction.invoice_number == "INV-MOCK-001"
-        assert extraction.supplier_name == "Mock Supplier LLC"
+        assert extraction.invoice_number == "INV-TEST-001"
+        assert extraction.supplier_name == "Test Supplier LLC"
         assert extraction.total == Decimal("110.00")
         assert extraction.subtotal == Decimal("100.00")
         assert extraction.tax == Decimal("10.00")
@@ -154,8 +201,9 @@ class TestProcessDocumentTask:
             status=DocumentStatus.QUEUED,
         )
 
-        res = process_document_task.delay(str(doc.id), provider="mock")
-        result_data = res.get()
+        with patch("apps.documents.tasks._get_llm_provider", return_value=_StubLiveProvider()):
+            res = process_document_task.delay(str(doc.id))
+            result_data = res.get()
 
         assert result_data["success"] is True
         doc.refresh_from_db()
@@ -221,20 +269,21 @@ class TestProcessDocumentTask:
         doc1 = Document.objects.create(
             filename="orig_invoice.txt",
             file_type="txt",
-            raw_text="Invoice INV-MOCK-001",
+            raw_text="Invoice INV-TEST-001",
             status=DocumentStatus.QUEUED,
         )
-        process_document_task.delay(str(doc1.id), provider="mock")
+        with patch("apps.documents.tasks._get_llm_provider", return_value=_StubLiveProvider()):
+            process_document_task.delay(str(doc1.id))
 
-        # 2. Second document with identical supplier and invoice number
-        doc2 = Document.objects.create(
-            filename="duplicate_invoice.txt",
-            file_type="txt",
-            raw_text="Invoice INV-MOCK-001 duplicate",
-            status=DocumentStatus.QUEUED,
-        )
-        res2 = process_document_task.delay(str(doc2.id), provider="mock")
-        res2.get()
+            # 2. Second document with identical supplier and invoice number
+            doc2 = Document.objects.create(
+                filename="duplicate_invoice.txt",
+                file_type="txt",
+                raw_text="Invoice INV-TEST-001 duplicate",
+                status=DocumentStatus.QUEUED,
+            )
+            res2 = process_document_task.delay(str(doc2.id))
+            res2.get()
 
         doc2.refresh_from_db()
         assert doc2.validation_status == ValidationStatusChoices.FAILED
@@ -296,21 +345,22 @@ class TestProcessDocumentTask:
         doc = Document.objects.create(
             filename="retry_direct.txt",
             file_type="txt",
-            raw_text="Invoice Number: INV-MOCK-001\nTotal: $110.00\nSubtotal: $100.00\nTax: $10.00",
+            raw_text="Invoice Number: INV-TEST-001\nTotal: $110.00\nSubtotal: $100.00\nTax: $10.00",
             status=DocumentStatus.FAILED,
             validation_status=ValidationStatusChoices.FAILED,
             error_message="Previous timeout",
         )
 
-        res = process_document_task.delay(str(doc.id), force=False, provider="mock")
-        result = res.get()
+        with patch("apps.documents.tasks._get_llm_provider", return_value=_StubLiveProvider()):
+            res = process_document_task.delay(str(doc.id), force=False)
+            result = res.get()
 
         assert result["success"] is True
         assert result["status"] == DocumentStatus.SUCCESS
         doc.refresh_from_db()
         assert doc.status == DocumentStatus.SUCCESS
         assert doc.error_message is None
-        assert doc.extraction.invoice_number == "INV-MOCK-001"
+        assert doc.extraction.invoice_number == "INV-TEST-001"
         assert doc.audit_logs.filter(action="REPROCESS", user_id="celery_worker").exists()
 
     def test_force_reprocessing_creates_audit_log(self):
@@ -318,13 +368,14 @@ class TestProcessDocumentTask:
         doc = Document.objects.create(
             filename="reprocess.txt",
             file_type="txt",
-            raw_text="Invoice INV-MOCK-001 Total 110",
+            raw_text="Invoice INV-TEST-001 Total 110",
             status=DocumentStatus.SUCCESS,
             validation_status=ValidationStatusChoices.VERIFIED,
         )
 
-        res = process_document_task.delay(str(doc.id), force=True, provider="mock")
-        result = res.get()
+        with patch("apps.documents.tasks._get_llm_provider", return_value=_StubLiveProvider()):
+            res = process_document_task.delay(str(doc.id), force=True)
+            result = res.get()
 
         assert result["success"] is True
         doc.refresh_from_db()
@@ -338,18 +389,19 @@ class TestProcessDocumentTask:
         doc = Document.objects.create(
             filename="repeat.txt",
             file_type="txt",
-            raw_text="Invoice Number: INV-MOCK-001\nTotal: $110.00\nSubtotal: $100.00\nTax: $10.00",
+            raw_text="Invoice Number: INV-TEST-001\nTotal: $110.00\nSubtotal: $100.00\nTax: $10.00",
             status=DocumentStatus.QUEUED,
         )
 
-        res1 = process_document_task.delay(str(doc.id), provider="mock")
-        res1_data = res1.get()
-        assert res1_data["success"] is True
-        assert res1_data["status"] == DocumentStatus.SUCCESS
+        with patch("apps.documents.tasks._get_llm_provider", return_value=_StubLiveProvider()):
+            res1 = process_document_task.delay(str(doc.id))
+            res1_data = res1.get()
+            assert res1_data["success"] is True
+            assert res1_data["status"] == DocumentStatus.SUCCESS
 
-        # Second submission of identical task
-        res2 = process_document_task.delay(str(doc.id), provider="mock")
-        res2_data = res2.get()
+            # Second submission of identical task
+            res2 = process_document_task.delay(str(doc.id))
+            res2_data = res2.get()
         assert res2_data["success"] is True
         assert "already been successfully processed" in res2_data["message"]
 
@@ -518,8 +570,9 @@ class TestProcessDocumentTask:
             status=DocumentStatus.QUEUED,
         )
 
-        res = process_document_task.delay(str(doc.id), provider="mock")
-        result = res.get()
+        with patch("apps.documents.tasks._get_llm_provider", return_value=_StubLiveProvider()):
+            res = process_document_task.delay(str(doc.id))
+            result = res.get()
 
         assert result["success"] is True
         doc.refresh_from_db()
@@ -527,6 +580,102 @@ class TestProcessDocumentTask:
         assert doc.page_count >= 1
         assert "INV-MOCK-001" in doc.raw_text
         assert doc.extraction.total == Decimal("110.00")
+
+    def test_mock_provider_without_canned_response_does_not_fabricate_invoice(self):
+        """P0-4 / A4 regression: mock provider without canned_response must NOT invent INV-MOCK-001 or mark VERIFIED."""
+        doc = Document.objects.create(
+            filename="random_memo.txt",
+            file_type="txt",
+            raw_text="Team lunch meeting notes: please bring sandwiches on Friday.",
+            status=DocumentStatus.QUEUED,
+        )
+
+        res = process_document_task.delay(str(doc.id), provider="mock")
+        result = res.get()
+
+        assert result["success"] is True
+        assert result["is_mock"] is True
+        assert result["validation_status"] != ValidationStatusChoices.VERIFIED
+
+        doc.refresh_from_db()
+        assert doc.metadata.get("is_mock") is True
+        assert doc.metadata.get("extraction_provider") == "mock"
+        assert doc.extraction.invoice_number is None
+        assert doc.extraction.supplier_name is None
+        assert doc.extraction.total is None
+        assert doc.validation_status != ValidationStatusChoices.VERIFIED
+        assert doc.validation_errors.filter(rule_id="MOCK_EXTRACTION_USED").exists()
+
+    def test_mock_provider_with_canned_response_never_auto_verified(self):
+        """A4 regression: even with valid canned JSON, mock provider is tagged is_mock and downgraded to NEEDS_REVIEW."""
+        doc = Document.objects.create(
+            filename="demo_mock.txt",
+            file_type="txt",
+            raw_text="Invoice Number: INV-TEST-001 Total $110.00",
+            status=DocumentStatus.QUEUED,
+        )
+
+        res = process_document_task.delay(
+            str(doc.id),
+            provider="mock",
+            canned_response=TEST_SAMPLE_INVOICE_JSON,
+        )
+        result = res.get()
+
+        assert result["success"] is True
+        assert result["is_mock"] is True
+        assert result["validation_status"] == ValidationStatusChoices.NEEDS_REVIEW
+
+        doc.refresh_from_db()
+        assert doc.metadata.get("is_mock") is True
+        assert doc.validation_status == ValidationStatusChoices.NEEDS_REVIEW
+        assert doc.validation_errors.filter(rule_id="MOCK_EXTRACTION_USED").exists()
+
+    def test_mock_provider_refused_in_production_task_path(self):
+        """P0-4 / A4 regression: DEBUG=False without DOCUMIND_ALLOW_MOCK_LLM=True refuses mock and fails task cleanly."""
+        from django.test import override_settings
+
+        doc = Document.objects.create(
+            filename="prod_guard.txt",
+            file_type="txt",
+            raw_text="Invoice INV-PROD-1 Total $50.00",
+            status=DocumentStatus.QUEUED,
+        )
+
+        with override_settings(DEBUG=False, DOCUMIND_ALLOW_MOCK_LLM=False):
+            res = process_document_task.delay(str(doc.id), provider="mock")
+            result = res.get()
+
+        assert result["success"] is False
+        assert result.get("error_code") == "CONFIG_ERROR"
+        assert "DEBUG=False" in result["error"]
+
+        doc.refresh_from_db()
+        assert doc.status == DocumentStatus.FAILED
+        assert not InvoiceExtraction.objects.filter(document=doc).exists()
+
+    def test_mock_provider_allowed_in_production_only_with_explicit_flag(self):
+        """A4 regression: DEBUG=False with DOCUMIND_ALLOW_MOCK_LLM=True permits controlled mock while tagging is_mock."""
+        from django.test import override_settings
+
+        doc = Document.objects.create(
+            filename="prod_opt_in.txt",
+            file_type="txt",
+            raw_text="Invoice INV-TEST-001 Total $110.00",
+            status=DocumentStatus.QUEUED,
+        )
+
+        with override_settings(DEBUG=False, DOCUMIND_ALLOW_MOCK_LLM=True):
+            res = process_document_task.delay(
+                str(doc.id),
+                provider="mock",
+                canned_response=TEST_SAMPLE_INVOICE_JSON,
+            )
+            result = res.get()
+
+        assert result["success"] is True
+        assert result["is_mock"] is True
+        assert result["validation_status"] == ValidationStatusChoices.NEEDS_REVIEW
 
 
 # =========================================================================
@@ -680,3 +829,17 @@ class TestReconcileDocumentsTask:
 
         assert result["success"] is False
         assert f"Document A ({rand_a}) not found" in result["error"]
+
+    def test_enqueue_reconciliation_task_handles_broker_failure(self):
+        """A3 regression: enqueue_reconciliation_task returns retryable dict instead of crashing when broker is down."""
+        from apps.documents.tasks import enqueue_reconciliation_task
+
+        with patch(
+            "apps.documents.tasks.reconcile_documents_task.delay",
+            side_effect=ConnectionError("Redis broker offline"),
+        ):
+            outcome = enqueue_reconciliation_task(str(uuid.uuid4()), str(uuid.uuid4()))
+
+        assert outcome["enqueued"] is False
+        assert outcome["retryable"] is True
+        assert "broker" in outcome["error"].lower()

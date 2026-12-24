@@ -10,6 +10,7 @@ import {
 import { Badge } from '@/components/ui/Badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/Card'
 import { MetricCards } from '@/components/layout/MetricCards'
+import { isMockDocument } from '@/utils/formatters'
 import type { DashboardMetrics, DocumentListItem } from '@/types/document'
 
 export interface DashboardOverviewProps {
@@ -124,11 +125,19 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
                     <tbody className="divide-y divide-slate-800/60 text-slate-300">
                       {recentDocuments.map((doc) => (
                         <tr key={doc.id} className="hover:bg-slate-800/40 transition-colors">
-                          <td className="py-3 px-4 font-medium text-slate-100 flex items-center gap-2 truncate max-w-[220px]">
+                          <td className="py-3 px-4 font-medium text-slate-100 flex items-center gap-2 truncate max-w-[260px]">
                             <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                             <span className="truncate" title={doc.filename}>
                               {doc.filename}
                             </span>
+                            {isMockDocument(doc) && (
+                              <span
+                                className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide bg-amber-950/80 text-amber-300 border border-amber-500/50"
+                                title="Extracted using simulated offline mock provider"
+                              >
+                                Mock
+                              </span>
+                            )}
                           </td>
                           <td className="py-3 px-3 uppercase font-mono text-[11px] text-slate-400">
                             {doc.file_type}

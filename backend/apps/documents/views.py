@@ -153,11 +153,73 @@ class DocumentViewSet(viewsets.ModelViewSet):
         except Document.DoesNotExist:
             raise Http404(f"Document with ID {pk_val} not found.")
 
+    def _enqueue_document_safely(
+        self,
+        doc: Document,
+        *,
+        force: Optional[bool] = None,
+    ) -> Optional[Response]:
+        """
+        Dispatches process_document_task safely after DB commit.
+        If the task broker (Redis/Celery) is unreachable or rejects dispatch,
+        transitions the Document out of QUEUED into retryable FAILED state
+        (preventing orphan QUEUED rows and HTTP 500 crashes) and returns a
+        structured HTTP 503 Service Unavailable response.
+        Returns None when dispatch succeeds.
+        """
+        try:
+            if force is None:
+                process_document_task.delay(str(doc.id))
+            else:
+                process_document_task.delay(str(doc.id), force=force)
+        except Exception as exc:
+            logger.error(
+                f"[API] Broker enqueue failed for document {doc.id} (force={force}): {exc}"
+            )
+            broker_msg = (
+                "Background task broker is unavailable. The document was saved in FAILED state "
+                "and can be retried once the worker queue recovers."
+            )
+            meta = dict(doc.metadata or {})
+            meta["enqueue_failed"] = True
+            meta["enqueue_error"] = str(exc)
+            meta["enqueue_failed_at"] = timezone.now().isoformat()
+
+            Document.objects.filter(id=doc.id).update(
+                status=DocumentStatus.FAILED,
+                error_message=broker_msg,
+                metadata=meta,
+                updated_at=timezone.now(),
+            )
+            doc.refresh_from_db()
+
+            payload = DocumentListSerializer(doc).data
+            payload["document_id"] = str(doc.id)
+            payload["retryable"] = True
+            payload["error"] = broker_msg
+            if force is not None:
+                payload["force"] = force
+            return Response(payload, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+        # Clear any prior enqueue_failed flag after a successful enqueue
+        # Refresh metadata first so we never clobber updates written synchronously in eager mode.
+        doc.refresh_from_db(fields=["metadata"])
+        if (doc.metadata or {}).get("enqueue_failed"):
+            meta = dict(doc.metadata or {})
+            meta.pop("enqueue_failed", None)
+            meta.pop("enqueue_error", None)
+            meta.pop("enqueue_failed_at", None)
+            Document.objects.filter(id=doc.id).update(metadata=meta, updated_at=timezone.now())
+
+        return None
+
     def create(self, request: Request, *args, **kwargs) -> Response:
         """
         Uploads and enqueues a new Document for background intelligence processing.
         Validates file integrity, extension, and size server-side.
-        Creates Document record with initial QUEUED status and invokes Celery pipeline task.
+        Commits Document record with initial QUEUED status before invoking Celery
+        so workers never race an uncommitted transaction, and fails safely to
+        retryable FAILED (HTTP 503) if the broker is down.
         """
         serializer = DocumentUploadSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -166,39 +228,43 @@ class DocumentViewSet(viewsets.ModelViewSet):
         raw_text = serializer.validated_data.get("raw_text")
         uploader = request.user.username if request.user and request.user.is_authenticated else "operator"
 
-        if uploaded_file:
-            cleaned_filename = serializer.validated_data["cleaned_filename"]
-            cleaned_ext = serializer.validated_data["cleaned_extension"]
-            cleaned_size = serializer.validated_data["cleaned_size"]
+        with transaction.atomic():
+            if uploaded_file:
+                cleaned_filename = serializer.validated_data["cleaned_filename"]
+                cleaned_ext = serializer.validated_data["cleaned_extension"]
+                cleaned_size = serializer.validated_data["cleaned_size"]
 
-            doc = Document.objects.create(
-                file=uploaded_file,
-                filename=cleaned_filename,
-                file_type=cleaned_ext,
-                file_size_bytes=cleaned_size,
-                raw_text=raw_text or "",
-                status=DocumentStatus.QUEUED,
-                validation_status=ValidationStatusChoices.PENDING,
-                metadata={"uploaded_by": uploader},
-            )
-        else:
-            # Direct raw text ingestion without physical file
-            text_bytes = (raw_text or "").encode("utf-8")
-            doc = Document.objects.create(
-                filename="pasted_content.txt",
-                file_type="txt",
-                file_size_bytes=len(text_bytes),
-                raw_text=raw_text,
-                status=DocumentStatus.QUEUED,
-                validation_status=ValidationStatusChoices.PENDING,
-                metadata={"uploaded_by": uploader},
-            )
+                doc = Document.objects.create(
+                    file=uploaded_file,
+                    filename=cleaned_filename,
+                    file_type=cleaned_ext,
+                    file_size_bytes=cleaned_size,
+                    raw_text=raw_text or "",
+                    status=DocumentStatus.QUEUED,
+                    validation_status=ValidationStatusChoices.PENDING,
+                    metadata={"uploaded_by": uploader},
+                )
+            else:
+                # Direct raw text ingestion without physical file
+                text_bytes = (raw_text or "").encode("utf-8")
+                doc = Document.objects.create(
+                    filename="pasted_content.txt",
+                    file_type="txt",
+                    file_size_bytes=len(text_bytes),
+                    raw_text=raw_text,
+                    status=DocumentStatus.QUEUED,
+                    validation_status=ValidationStatusChoices.PENDING,
+                    metadata={"uploaded_by": uploader},
+                )
 
         logger.info(f"[API] Created document {doc.id} ({doc.filename}). Enqueueing Celery processing task.")
 
-        # Enqueue async background task
-        process_document_task.delay(str(doc.id))
+        # Enqueue async background task safely after commit
+        error_response = self._enqueue_document_safely(doc)
+        if error_response is not None:
+            return error_response
 
+        doc.refresh_from_db()
         response_data = DocumentListSerializer(doc).data
         response_data["message"] = "Document uploaded successfully and queued for processing."
         return Response(response_data, status=status.HTTP_201_CREATED)
@@ -306,7 +372,9 @@ class DocumentViewSet(viewsets.ModelViewSet):
             f"[API] Reprocessing requested for doc {doc.id} by {operator} "
             f"(previous_status={previous_status}, force={force})."
         )
-        process_document_task.delay(str(doc.id), force=force)
+        error_response = self._enqueue_document_safely(doc, force=force)
+        if error_response is not None:
+            return error_response
 
         doc.refresh_from_db()
         return Response(

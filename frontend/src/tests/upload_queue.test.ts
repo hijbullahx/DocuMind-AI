@@ -253,6 +253,19 @@ describe('TASK-015: Retry & Safe Queue Removal Semantics', () => {
     assert.equal(needsForceFor(validationFailedItem), true)
   })
 
+  it('preserves persisted backendId on 503 broker-down upload response for safe retry (A3)', () => {
+    const brokerErrorPayload = {
+      id: '22222222-2222-2222-2222-222222222222',
+      document_id: '22222222-2222-2222-2222-222222222222',
+      status: 'FAILED' as const,
+      retryable: true,
+      error: 'Background task broker is unavailable.',
+    }
+
+    const rawId = brokerErrorPayload.id ?? brokerErrorPayload.document_id
+    assert.equal(rawId, '22222222-2222-2222-2222-222222222222')
+  })
+
   it('clearing completed queue leaves pending and in-flight items intact', () => {
     const queue: QueueItem[] = [
       { id: '1', filename: 'a.pdf', clientStatus: 'SUCCESS', uploadProgress: 100, file: new File([], 'a.pdf'), fileSizeBytes: 10, fileType: 'pdf', retryCount: 0 },

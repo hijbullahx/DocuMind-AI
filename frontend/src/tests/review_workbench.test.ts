@@ -13,6 +13,7 @@ import {
   formatCurrency,
   formatDate,
   formatDateTime,
+  isMockDocument,
 } from '../utils/formatters.ts'
 import type { ValidationError } from '../types/document.ts'
 
@@ -51,6 +52,16 @@ describe('TASK-016: Formatting & Display Utilities', () => {
 
     const isoStr = '2026-03-15T10:30:00Z'
     assert.match(formatDateTime(isoStr), /2026/)
+  })
+
+  it('detects simulated/mock extractions from API flag, metadata, or model name (A4)', () => {
+    assert.equal(isMockDocument({ is_mock: true }), true)
+    assert.equal(isMockDocument({ extraction_provider: 'mock' }), true)
+    assert.equal(isMockDocument({ metadata: { is_mock: true } }), true)
+    assert.equal(isMockDocument({ metadata: { extraction_mode: 'mock' } }), true)
+    assert.equal(isMockDocument({ extraction: { llm_model: 'mock-demo' } }), true)
+    assert.equal(isMockDocument({ is_mock: false, extraction: { llm_model: 'gemini-1.5-flash' } }), false)
+    assert.equal(isMockDocument(null), false)
   })
 
   it('normalizes extraction confidence scores correctly', () => {

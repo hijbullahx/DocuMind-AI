@@ -176,11 +176,25 @@ export function useUploadQueue(onDocumentCompleted?: () => void) {
             ? err.message
             : 'Upload failed due to network error.'
 
+        // A3: If backend persisted the file but broker dispatch failed (HTTP 503),
+        // preserve backendId + FAILED status so Retry calls /reprocess/ instead of duplicating upload.
+        let persistedBackendId: string | undefined
+        if (err instanceof ApiError && err.status === 503 && err.data && typeof err.data === 'object') {
+          const payload = err.data as Record<string, unknown>
+          const rawId = payload.id ?? payload.document_id
+          if (typeof rawId === 'string' && rawId.length > 0) {
+            persistedBackendId = rawId
+          }
+        }
+
         setQueue((prev) =>
           prev.map((q) =>
             q.id === item.id
               ? {
                   ...q,
+                  backendId: persistedBackendId ?? q.backendId,
+                  backendStatus: persistedBackendId ? 'FAILED' : q.backendStatus,
+                  uploadProgress: persistedBackendId ? 100 : q.uploadProgress,
                   clientStatus: 'FAILED',
                   errorMessage: errorMsg,
                 }

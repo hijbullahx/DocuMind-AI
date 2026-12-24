@@ -197,3 +197,7 @@ MAX_UPLOAD_SIZE_BYTES = 25 * 1024 * 1024  # 25 MB max document file size
 ALLOWED_DOCUMENT_EXTENSIONS = {
     'pdf', 'png', 'jpg', 'jpeg', 'tiff', 'tif', 'xlsx', 'xls', 'csv', 'txt'
 }
+
+# AI Provider Safety Guard (A4)
+# Mock LLM provider is refused when DEBUG=False unless explicitly opted in.
+DOCUMIND_ALLOW_MOCK_LLM = os.environ.get('DOCUMIND_ALLOW_MOCK_LLM', 'False').lower() in ('true', '1', 'yes')

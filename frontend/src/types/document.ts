@@ -84,6 +84,7 @@ export interface DocumentListItem {
   page_count: number
   status: DocumentStatus
   validation_status: ValidationStatus
+  is_mock?: boolean
   error_message: string | null
   created_at: string
   updated_at: string
@@ -92,6 +93,7 @@ export interface DocumentListItem {
 export interface DocumentDetail extends DocumentListItem {
   raw_text: string | null
   metadata: Record<string, unknown>
+  extraction_provider?: string | null
   extraction: InvoiceExtraction | null
   validation_errors: ValidationError[]
   audit_logs: AuditLog[]
