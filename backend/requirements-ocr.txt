@@ -1,0 +1,4 @@
+# Optional Heavy OCR Engine (EasyOCR + PyTorch)
+-r requirements.txt
+
+easyocr==1.7.2

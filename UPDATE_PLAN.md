@@ -49,7 +49,7 @@ Baseline audited independently against `DocuMind-AI-review.zip` (167 tracked fil
 ---
 
 ### A1 — Fix Fresh Install, Pin Dependencies & Repair CI
-- **ID:** `A1` | **Priority:** `P0` | **Status:** `PENDING`
+- **ID:** `A1` | **Priority:** `P0` | **Status:** `PARTIALLY_VERIFIED` *(Backend & fresh-install checks verified locally on 2026-12-24; frontend suite not re-run because `node`/`npm` is not installed on this Linux host, and GitHub Actions CI run pending push)*
 - **Dependencies:** None
 - **Files likely touched:**
   - `backend/documind/settings.py`
@@ -640,4 +640,5 @@ Submission blockers (`A1–A6`) come strictly first so the repo is installable, 
 | Item | Status | Date | Summary & Evidence |
 | :--- | :--- | :--- | :--- |
 | Baseline | VERIFIED | 2026-12-23 | 381/381 backend tests (1 skipped), 116/116 frontend tests, build ok, 0 lint errors; P0-1..P0-4 & G1..G9 logged above. |
-| A1–B6 | PENDING | — | Awaiting user review & acceptance of `UPDATE_PLAN.md`. |
+| A1 | PARTIALLY_VERIFIED | 2026-12-24 | Added `django.contrib.postgres` to `INSTALLED_APPS`; pinned Django `5.2.20` LTS + runtime deps in `backend/requirements.txt` (added explicit `Pillow==13.0.0` & `numpy==2.4.4`, removed unused `pandas`); split `backend/requirements-dev.txt` (`pytest==9.2.0`, `reportlab==5.1.0`) and `backend/requirements-ocr.txt` (`easyocr==1.7.2`); updated `.github/workflows/ci.yml`; added `backend/tests/test_system_checks.py`. Verified locally (Python 3.14.4, `backend/.venv`): `pip check` clean, `manage.py check` clean (SQLite & PostgreSQL config), `makemigrations --check --dry-run` no changes, fresh SQLite `migrate --no-input` (34 migrations OK), `runserver` + `GET /api/health/` 200 OK, `pytest` `385 passed, 1 skipped` in 6.87s. Not run locally: frontend `npm` suite (`node`/`npm` not installed on this Linux host; zero frontend files modified) and live GitHub Actions workflow run. |
+| A2–B6 | PENDING | — | Waiting for user acceptance of A1 before starting A2. |
